@@ -34,7 +34,7 @@ FACE_BOX_THICKNESS = 1
 SWAP_HANDEDNESS = True
 VOICE_NAME = "it-IT-ElsaNeural"
 VOICE_RATE = "-15%"
-POLICE_COMMAND_PHRASE = "Salve Signore, come posso esserti utile?"
+ASSISTANCE_PHRASE = "Hello sir, how can I help you?"
 COMMAND_HOLD_SECONDS = 0.45
 
 
@@ -54,7 +54,7 @@ def is_closed_fist(hand, width, height):
 
 
 def recognize_command_gesture(hand, width, height):
-    """Recognize the three dedicated command gestures."""
+    """Recognize the dedicated command gestures."""
     points = [to_pixel(point, width, height) for point in hand]
     thumb = points[4]
     index_tip = points[8]
@@ -62,6 +62,9 @@ def recognize_command_gesture(hand, width, height):
     middle_joint = points[10]
     ring_tip = points[16]
     ring_joint = points[14]
+    little_tip = points[20]
+    little_joint = points[18]
+    wrist = points[0]
 
     pinch_limit = max(
         28,
@@ -74,11 +77,36 @@ def recognize_command_gesture(hand, width, height):
         middle_tip[1] >= middle_joint[1]
         and ring_tip[1] >= ring_joint[1]
     )
+    thumb_up = (
+        thumb[1] < points[3][1] - 0.08 * max(
+            1.0, math.dist(wrist, points[9])
+        )
+        and math.dist(thumb, wrist)
+        > math.dist(points[3], wrist) * 1.08
+    )
+    little_up = (
+        little_tip[1] < little_joint[1] - 0.08 * max(
+            1.0, math.dist(wrist, points[9])
+        )
+        and math.dist(little_tip, wrist)
+        > math.dist(little_joint, wrist) * 1.08
+    )
+    index_folded = finger_is_folded(points, 8, 6, wrist)
+    middle_folded = finger_is_folded(points, 12, 10, wrist)
+    ring_folded = finger_is_folded(points, 16, 14, wrist)
 
     if thumb_middle:
         return "MENU"
     if thumb_ring:
         return "SAY"
+    if (
+        thumb_up
+        and little_up
+        and index_folded
+        and middle_folded
+        and ring_folded
+    ):
+        return "LIST"
     if middle_down:
         return "EXIT"
     return None
@@ -397,9 +425,11 @@ def main():
                 if current_command == "MENU":
                     command_menu_open = not command_menu_open
                 elif current_command == "SAY":
-                    speech_queue.put(POLICE_COMMAND_PHRASE)
+                    speech_queue.put(ASSISTANCE_PHRASE)
                 elif current_command == "EXIT":
                     shutdown_requested = True
+                elif current_command == "LIST":
+                    command_menu_open = not command_menu_open
 
             current_word = words[0][0] if words else None
             now = time.monotonic()
@@ -498,13 +528,14 @@ def main():
                     "Thumb + middle: toggle menu",
                     "Thumb + ring: speak assistance phrase",
                     "Middle + ring down: exit",
+                    "Thumb + little raised: show command list",
                 )
                 panel_x = width - 360
                 panel_y = 20
                 cv2.rectangle(
                     output,
                     (panel_x - 10, panel_y - 10),
-                    (width - 10, panel_y + 92),
+                    (width - 10, panel_y + 116),
                     (20, 20, 20),
                     -1,
                 )
