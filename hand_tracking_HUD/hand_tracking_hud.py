@@ -34,6 +34,8 @@ FACE_BOX_THICKNESS = 1
 SWAP_HANDEDNESS = True
 VOICE_NAME = "it-IT-ElsaNeural"
 VOICE_RATE = "-15%"
+POLICE_COMMAND_PHRASE = "Salve Signore, come posso esserti utile?"
+COMMAND_HOLD_SECONDS = 0.45
 
 
 def to_pixel(landmark, width, height):
@@ -49,6 +51,37 @@ def is_closed_fist(hand, width, height):
         if math.dist(tip, wrist) < math.dist(joint, wrist):
             folded += 1
     return folded >= 3
+
+
+def recognize_command_gesture(hand, width, height):
+    """Recognize the three dedicated command gestures."""
+    points = [to_pixel(point, width, height) for point in hand]
+    thumb = points[4]
+    index_tip = points[8]
+    middle_tip = points[12]
+    middle_joint = points[10]
+    ring_tip = points[16]
+    ring_joint = points[14]
+
+    pinch_limit = max(
+        28,
+        int(math.dist(points[0], points[9]) * 0.22),
+    )
+
+    thumb_middle = math.dist(thumb, middle_tip) < pinch_limit
+    thumb_ring = math.dist(thumb, ring_tip) < pinch_limit
+    middle_down = (
+        middle_tip[1] >= middle_joint[1]
+        and ring_tip[1] >= ring_joint[1]
+    )
+
+    if thumb_middle:
+        return "MENU"
+    if thumb_ring:
+        return "SAY"
+    if middle_down:
+        return "EXIT"
+    return None
 
 
 def finger_is_up(points, tip_id, joint_id, wrist, scale):
@@ -287,6 +320,11 @@ def main():
     last_spoken_word = None
     last_word_seen = 0.0
     gesture_status = "waiting"
+    command_menu_open = False
+    candidate_command = None
+    candidate_command_since = 0.0
+    last_command = None
+    shutdown_requested = False
 
     try:
         while True:
@@ -306,6 +344,7 @@ def main():
 
             fists = {}
             words = []
+            commands = []
 
             for i, hand in enumerate(hand_result.hand_landmarks):
                 handedness = hand_result.handedness[i]
@@ -329,6 +368,38 @@ def main():
                         max(25, min(point[1] for point in points) - 15),
                     )
                     words.append((word, label_pos))
+
+                command = recognize_command_gesture(hand, width, height)
+                if command:
+                    points = [to_pixel(point, width, height) for point in hand]
+                    label_pos = (
+                        min(point[0] for point in points),
+                        max(25, min(point[1] for point in points) - 15),
+                    )
+                    commands.append((command, label_pos))
+
+            current_command = commands[0][0] if commands else None
+            now = time.monotonic()
+
+            if current_command is None:
+                candidate_command = None
+                candidate_command_since = 0.0
+            elif current_command != candidate_command:
+                candidate_command = current_command
+                candidate_command_since = now
+                last_command = None
+            elif (
+                now - candidate_command_since >= COMMAND_HOLD_SECONDS
+                and current_command != last_command
+            ):
+                last_command = current_command
+
+                if current_command == "MENU":
+                    command_menu_open = not command_menu_open
+                elif current_command == "SAY":
+                    speech_queue.put(POLICE_COMMAND_PHRASE)
+                elif current_command == "EXIT":
+                    shutdown_requested = True
 
             current_word = words[0][0] if words else None
             now = time.monotonic()
@@ -358,6 +429,8 @@ def main():
                 gesture_status = "background toggle"
             elif any(fists.values()):
                 gesture_status = "fist"
+            elif candidate_command is not None:
+                gesture_status = candidate_command.lower()
             elif words:
                 gesture_status = words[0][0]
             else:
@@ -420,6 +493,33 @@ def main():
                     (0, 255, 255), 2, cv2.LINE_AA,
                 )
 
+            if command_menu_open:
+                menu_items = (
+                    "Thumb + middle: toggle menu",
+                    "Thumb + ring: speak assistance phrase",
+                    "Middle + ring down: exit",
+                )
+                panel_x = width - 360
+                panel_y = 20
+                cv2.rectangle(
+                    output,
+                    (panel_x - 10, panel_y - 10),
+                    (width - 10, panel_y + 92),
+                    (20, 20, 20),
+                    -1,
+                )
+                for item_index, item in enumerate(menu_items):
+                    cv2.putText(
+                        output,
+                        item,
+                        (panel_x, panel_y + 18 + item_index * 24),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
             cv2.putText(
                 output,
                 f"Gesture: {gesture_status}",
@@ -431,7 +531,8 @@ def main():
                 cv2.LINE_AA,
             )
             cv2.imshow(WINDOW_NAME, output)
-            if cv2.waitKey(1) & 0xFF == 27:
+            key = cv2.waitKey(1) & 0xFF
+            if key == 27 or shutdown_requested:
                 break
     finally:
         camera.release()
