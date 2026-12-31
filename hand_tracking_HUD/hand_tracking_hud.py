@@ -102,11 +102,11 @@ def recognize_word_gesture(hand, width, height):
         and ring_folded
         and little_folded
     ):
-        return "IO"
+        return "I"
     if thumb_up and index_up and middle_up and ring_folded and little_folded:
-        return "EGLI"
+        return "HE"
     if index_up and middle_folded and ring_folded and little_folded:
-        return "TU"
+        return "YOU"
     return None
 
 
@@ -276,7 +276,7 @@ def main():
         daemon=True,
     )
     speech_thread.start()
-    speech_queue.put("Bentornato Signore, HUD pronto")
+    speech_queue.put("Welcome back, sir. HUD ready.")
 
     background_mode = False
     both_fists_were_closed = False
