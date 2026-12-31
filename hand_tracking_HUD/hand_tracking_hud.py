@@ -1,0 +1,447 @@
+"""Interactive hand-gesture HUD with face and background effects."""
+
+from pathlib import Path
+import asyncio
+import math
+import tempfile
+import threading
+import time
+from queue import Queue
+
+import cv2
+import edge_tts
+import mediapipe as mp
+import numpy as np
+from playsound import playsound
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+HAND_MODEL = REPOSITORY_ROOT / "hand_landmarker.task"
+SEGMENTATION_MODEL = REPOSITORY_ROOT / "selfie_segmenter.tflite"
+BACKGROUND_IMAGE = REPOSITORY_ROOT / "background.jpg"
+FACE_IMAGES_DIR = REPOSITORY_ROOT / "face_reference"
+
+CAMERA_INDEX = 1
+CAPTURE_SIZE = (800, 600)
+WINDOW_SIZE = (960, 720)
+WINDOW_NAME = "Hand Tracking HUD"
+FACE_SIZE = (200, 200)
+FACE_MATCH_THRESHOLD = 75
+FACE_DETECTION_INTERVAL = 5
+FACE_BOX_THICKNESS = 1
+SWAP_HANDEDNESS = True
+VOICE_NAME = "it-IT-ElsaNeural"
+VOICE_RATE = "-15%"
+
+
+def to_pixel(landmark, width, height):
+    return int(landmark.x * width), int(landmark.y * height)
+
+
+def is_closed_fist(hand, width, height):
+    wrist = to_pixel(hand[0], width, height)
+    folded = 0
+    for tip_id, joint_id in ((8, 6), (12, 10), (16, 14), (20, 18)):
+        tip = to_pixel(hand[tip_id], width, height)
+        joint = to_pixel(hand[joint_id], width, height)
+        if math.dist(tip, wrist) < math.dist(joint, wrist):
+            folded += 1
+    return folded >= 3
+
+
+def finger_is_up(points, tip_id, joint_id, wrist, scale):
+    tip = points[tip_id]
+    joint = points[joint_id]
+    return (
+        tip[1] < joint[1] - 0.08 * scale
+        and math.dist(tip, wrist) > math.dist(joint, wrist) * 1.08
+    )
+
+
+def finger_is_folded(points, tip_id, joint_id, wrist):
+    return (
+        math.dist(points[tip_id], wrist)
+        < math.dist(points[joint_id], wrist) * 1.15
+    )
+
+
+def recognize_word_gesture(hand, width, height):
+    points = [to_pixel(point, width, height) for point in hand]
+    wrist = points[0]
+    scale = max(1.0, math.dist(points[0], points[9]))
+
+    thumb_tip = points[4]
+    thumb_joint = points[3]
+    thumb_extended = (
+        math.dist(thumb_tip, wrist)
+        > math.dist(thumb_joint, wrist) * 1.08
+    )
+    thumb_up = (
+        thumb_extended
+        and thumb_tip[1] < thumb_joint[1] - 0.08 * scale
+    )
+    thumb_horizontal = (
+        thumb_extended
+        and abs(thumb_tip[0] - thumb_joint[0])
+        > 1.3 * abs(thumb_tip[1] - thumb_joint[1])
+    )
+
+    index_up = finger_is_up(points, 8, 6, wrist, scale)
+    middle_up = finger_is_up(points, 12, 10, wrist, scale)
+    index_folded = finger_is_folded(points, 8, 6, wrist)
+    middle_folded = finger_is_folded(points, 12, 10, wrist)
+    ring_folded = finger_is_folded(points, 16, 14, wrist)
+    little_folded = finger_is_folded(points, 20, 18, wrist)
+
+    if (
+        thumb_horizontal
+        and index_folded
+        and middle_folded
+        and ring_folded
+        and little_folded
+    ):
+        return "IO"
+    if thumb_up and index_up and middle_up and ring_folded and little_folded:
+        return "EGLI"
+    if index_up and middle_folded and ring_folded and little_folded:
+        return "TU"
+    return None
+
+
+def replace_background(frame, mp_image, segmenter, background):
+    result = segmenter.segment(mp_image)
+    category_mask = result.category_mask.numpy_view()
+    person_mask = (category_mask == 1).astype(np.float32)
+
+    height, width = frame.shape[:2]
+    person_mask = cv2.resize(person_mask, (width, height))
+    person_mask = cv2.GaussianBlur(person_mask, (0, 0), 3)
+    alpha = person_mask[:, :, np.newaxis]
+
+    resized_background = cv2.resize(background, (width, height))
+    composite = frame.astype(np.float32) * alpha
+    composite += resized_background.astype(np.float32) * (1.0 - alpha)
+    return np.clip(composite, 0, 255).astype(np.uint8)
+
+
+def speech_worker(speech_queue):
+    while True:
+        text = speech_queue.get()
+        try:
+            if text is None:
+                return
+
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as file:
+                audio_path = Path(file.name)
+
+            try:
+                message = edge_tts.Communicate(
+                    text,
+                    voice=VOICE_NAME,
+                    rate=VOICE_RATE,
+                )
+                asyncio.run(
+                    asyncio.wait_for(message.save(str(audio_path)), timeout=30)
+                )
+                playsound(str(audio_path))
+            finally:
+                audio_path.unlink(missing_ok=True)
+        except Exception as error:
+            print(f"Speech synthesis/playback failed: {error}")
+        finally:
+            speech_queue.task_done()
+
+
+def load_face_recognizer(face_cascade, face_directory):
+    image_extensions = {".jpg", ".jpeg", ".png", ".bmp"}
+    image_paths = [
+        path for path in face_directory.iterdir()
+        if path.is_file() and path.suffix.lower() in image_extensions
+    ]
+    if not image_paths:
+        raise RuntimeError(
+            f"No face-reference images found in {face_directory}."
+        )
+
+    faces = []
+    for image_path in image_paths:
+        image = cv2.imread(str(image_path))
+        if image is None:
+            continue
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        detected = face_cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=5,
+            minSize=(60, 60),
+        )
+        if len(detected) == 0:
+            continue
+
+        x, y, width, height = max(
+            detected,
+            key=lambda box: box[2] * box[3],
+        )
+        face = cv2.resize(gray[y:y + height, x:x + width], FACE_SIZE)
+        faces.append(cv2.equalizeHist(face))
+
+    if not faces:
+        raise RuntimeError(
+            "No usable faces found in the reference images. "
+            "Use clear, front-facing photos."
+        )
+
+    recognizer = cv2.face.LBPHFaceRecognizer_create(
+        threshold=FACE_MATCH_THRESHOLD
+    )
+    recognizer.train(faces, np.ones(len(faces), dtype=np.int32))
+    return recognizer
+
+
+def main():
+    hand_model = REPOSITORY_ROOT / "hand_landmarker.task"
+    segment_model = REPOSITORY_ROOT / "selfie_segmenter.tflite"
+    background_path = REPOSITORY_ROOT / "background.jpg"
+
+    for asset in (hand_model, segment_model, background_path):
+        if not asset.is_file():
+            raise FileNotFoundError(f"Required asset not found: {asset}")
+    if not FACE_IMAGES_DIR.is_dir():
+        raise FileNotFoundError(
+            f"Face-reference folder not found: {FACE_IMAGES_DIR}"
+        )
+    if not hasattr(cv2, "face"):
+        raise RuntimeError(
+            "cv2.face is unavailable. Install opencv-contrib-python "
+            "in this Python environment."
+        )
+
+    background = cv2.imread(str(background_path))
+    if background is None:
+        raise RuntimeError(f"Could not read background image: {background_path}")
+
+    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    face_cascade = cv2.CascadeClassifier(str(cascade_path))
+    if face_cascade.empty():
+        raise RuntimeError("Could not load OpenCV's face detector.")
+    recognizer = load_face_recognizer(face_cascade, FACE_IMAGES_DIR)
+
+    hand_options = vision.HandLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path=str(hand_model)),
+        num_hands=2,
+    )
+    detector = vision.HandLandmarker.create_from_options(hand_options)
+
+    segmenter_options = vision.ImageSegmenterOptions(
+        base_options=python.BaseOptions(model_asset_path=str(segment_model)),
+        output_category_mask=True,
+    )
+    segmenter = vision.ImageSegmenter.create_from_options(segmenter_options)
+
+    camera = cv2.VideoCapture(CAMERA_INDEX)
+    if not camera.isOpened():
+        detector.close()
+        segmenter.close()
+        raise RuntimeError(
+            f"Could not open camera {CAMERA_INDEX}; try another index."
+        )
+
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAPTURE_SIZE[0])
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAPTURE_SIZE[1])
+    print(
+        "Camera resolution:",
+        int(camera.get(cv2.CAP_PROP_FRAME_WIDTH)),
+        "x",
+        int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+    )
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, *WINDOW_SIZE)
+
+    connections = (
+        (0, 1), (1, 2), (2, 3), (3, 4),
+        (0, 5), (5, 6), (6, 7), (7, 8),
+        (5, 9), (9, 10), (10, 11), (11, 12),
+        (9, 13), (13, 14), (14, 15), (15, 16),
+        (13, 17), (17, 18), (18, 19), (19, 20),
+        (0, 17),
+    )
+
+    speech_queue = Queue()
+    speech_thread = threading.Thread(
+        target=speech_worker,
+        args=(speech_queue,),
+        daemon=True,
+    )
+    speech_thread.start()
+    speech_queue.put("Bentornato Signore, HUD pronto")
+
+    background_mode = False
+    both_fists_were_closed = False
+    frame_count = 0
+    cached_faces = []
+    candidate_word = None
+    candidate_since = 0.0
+    last_spoken_word = None
+    last_word_seen = 0.0
+    gesture_status = "waiting"
+
+    try:
+        while True:
+            success, frame = camera.read()
+            if not success:
+                raise RuntimeError("Could not read a frame from the camera.")
+
+            frame = cv2.flip(frame, 1)
+            height, width = frame.shape[:2]
+            frame_count += 1
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=rgb_frame,
+            )
+            hand_result = detector.detect(mp_image)
+
+            fists = {}
+            words = []
+
+            for i, hand in enumerate(hand_result.hand_landmarks):
+                handedness = hand_result.handedness[i]
+                detected_side = (
+                    handedness[0].category_name if handedness else str(i)
+                )
+                side = (
+                    {"Left": "Right", "Right": "Left"}.get(
+                        detected_side, detected_side
+                    )
+                    if SWAP_HANDEDNESS
+                    else detected_side
+                )
+                fists[side] = is_closed_fist(hand, width, height)
+
+                word = recognize_word_gesture(hand, width, height)
+                if word:
+                    points = [to_pixel(point, width, height) for point in hand]
+                    label_pos = (
+                        min(point[0] for point in points),
+                        max(25, min(point[1] for point in points) - 15),
+                    )
+                    words.append((word, label_pos))
+
+            current_word = words[0][0] if words else None
+            now = time.monotonic()
+            if current_word is None:
+                candidate_word = None
+                candidate_since = 0.0
+                if now - last_word_seen > 0.6:
+                    last_spoken_word = None
+            else:
+                last_word_seen = now
+                if current_word != candidate_word:
+                    candidate_word = current_word
+                    candidate_since = now
+                elif (
+                    now - candidate_since >= 0.35
+                    and current_word != last_spoken_word
+                ):
+                    speech_queue.put(current_word.lower())
+                    last_spoken_word = current_word
+
+            both_fists = len(fists) == 2 and all(fists.values())
+            if both_fists and not both_fists_were_closed:
+                background_mode = not background_mode
+            both_fists_were_closed = both_fists
+
+            if both_fists:
+                gesture_status = "background toggle"
+            elif any(fists.values()):
+                gesture_status = "fist"
+            elif words:
+                gesture_status = words[0][0]
+            else:
+                gesture_status = "waiting"
+            if frame_count == 1 or frame_count % FACE_DETECTION_INTERVAL == 0:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                detected_faces = face_cascade.detectMultiScale(
+                    gray,
+                    scaleFactor=1.1,
+                    minNeighbors=5,
+                    minSize=(60, 60),
+                )
+                cached_faces = []
+                for x, y, face_width, face_height in detected_faces:
+                    face = cv2.resize(
+                        gray[y:y + face_height, x:x + face_width],
+                        FACE_SIZE,
+                    )
+                    label, _confidence = recognizer.predict(
+                        cv2.equalizeHist(face)
+                    )
+                    cached_faces.append(
+                        (x, y, face_width, face_height, label == 1)
+                    )
+
+            if background_mode:
+                output = replace_background(frame, mp_image, segmenter, background)
+            else:
+                output = frame.copy()
+
+            if not background_mode:
+                for x, y, face_width, face_height, is_known in cached_faces:
+                    if is_known:
+                        cv2.rectangle(
+                            output,
+                            (x, y),
+                            (x + face_width, y + face_height),
+                            (0, 255, 0),
+                            FACE_BOX_THICKNESS,
+                            cv2.LINE_AA,
+                        )
+
+                for hand in hand_result.hand_landmarks:
+                    points = [to_pixel(point, width, height) for point in hand]
+                    for start, end in connections:
+                        cv2.line(
+                            output, points[start], points[end],
+                            (0, 255, 0), 2, cv2.LINE_AA,
+                        )
+                    for point in points:
+                        cv2.circle(
+                            output, point, 4,
+                            (0, 0, 255), -1, cv2.LINE_AA,
+                        )
+
+            for word, position in words:
+                cv2.putText(
+                    output, word, position,
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                    (0, 255, 255), 2, cv2.LINE_AA,
+                )
+
+            cv2.putText(
+                output,
+                f"Gesture: {gesture_status}",
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.imshow(WINDOW_NAME, output)
+            if cv2.waitKey(1) & 0xFF == 27:
+                break
+    finally:
+        camera.release()
+        detector.close()
+        segmenter.close()
+        speech_queue.join()
+        speech_queue.put(None)
+        speech_thread.join()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

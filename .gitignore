@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Personal images, downloaded models, and generated audio
+hand_landmarker.task
+selfie_segmenter.tflite
+background.jpg
+face_reference/
+*.mp3
