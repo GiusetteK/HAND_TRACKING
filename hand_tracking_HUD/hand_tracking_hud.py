@@ -161,8 +161,6 @@ def recognize_word_gesture(hand, width, height):
 def recognize_command_gesture(hand, width, height):
     points = [to_pixel(point, width, height) for point in hand]
     thumb = points[4]
-    middle_tip = points[12]
-    middle_joint = points[10]
     ring_tip = points[16]
     ring_joint = points[14]
     little_tip = points[20]
@@ -171,7 +169,6 @@ def recognize_command_gesture(hand, width, height):
     scale = max(1.0, math.dist(wrist, points[9]))
 
     pinch_limit = max(28, int(scale * 0.22))
-    thumb_middle = math.dist(thumb, middle_tip) < pinch_limit
     thumb_ring = math.dist(thumb, ring_tip) < pinch_limit
 
     thumb_up = (
@@ -183,12 +180,9 @@ def recognize_command_gesture(hand, width, height):
         and math.dist(little_tip, wrist)
         > math.dist(little_joint, wrist) * 1.08
     )
-    index_folded = finger_is_folded(points, 8, 6, wrist)
     middle_folded = finger_is_folded(points, 12, 10, wrist)
     ring_folded = finger_is_folded(points, 16, 14, wrist)
 
-    if thumb_middle:
-        return "MENU"
     if thumb_ring:
         return "SAY"
     if thumb_up and little_up and index_folded and middle_folded and ring_folded:
@@ -303,9 +297,9 @@ def draw_status(output, gesture_status):
 
 def draw_command_menu(output, width):
     items = (
-        "Thumb + middle: toggle menu",
+        "Thumb + middle: no command assigned",
         "Thumb + ring: speak assistance phrase",
-        "Thumb + little raised: toggle command list",
+        "Thumb + little raised: toggle menu",
     )
     panel_x = max(12, width - 410)
     panel_y = 20
@@ -485,7 +479,7 @@ def main():
                 and current_command != last_command
             ):
                 last_command = current_command
-                if current_command == "MENU" or current_command == "LIST":
+                if current_command == "LIST":
                     menu_open = not menu_open
                 elif current_command == "SAY":
                     speech_queue.put(ASSISTANCE_MESSAGE)

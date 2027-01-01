@@ -77,9 +77,9 @@ Press **Esc** in the OpenCV window to exit. Camera index and capture size are co
 - Horizontal thumb: display and speak **I**.
 - Index finger raised: display and speak **YOU**.
 - Thumb, index, and middle fingers raised: display and speak **HE**.
-- Thumb and middle finger pinched: open or close the command menu.
+- Thumb and middle finger pinched: no command is assigned yet.
 - Thumb and ring finger pinched: speak the configured assistance phrase.
-- Thumb and little finger raised: open or close the command list.
+- Thumb and little finger raised: open or close the command menu.
 - Close a fist: clear HUD overlays and recognized output.
 - Close both fists to toggle the replacement background.
 - Press **Esc** to exit.
