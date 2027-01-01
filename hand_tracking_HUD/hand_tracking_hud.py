@@ -3,15 +3,20 @@
 from pathlib import Path
 import asyncio
 import math
+import os
 import tempfile
 import threading
 import time
-from queue import Queue
+from queue import Empty, Queue
 
 import cv2
 import edge_tts
 import mediapipe as mp
 import numpy as np
+import sounddevice as sd
+import speech_recognition as sr
+from google import genai
+from google.genai import types
 from playsound import playsound
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -65,6 +70,16 @@ VOICE_NAME = "it-IT-ElsaNeural"
 VOICE_RATE = "-15%"
 WELCOME_MESSAGE = "Bentornato Signore, HUD pronto."
 ASSISTANCE_MESSAGE = "Salve Signore, come posso esserti utile?"
+GEMINI_MODEL = "gemini-2.5-flash"
+SPEECH_SAMPLE_RATE = 16000
+SPEECH_BLOCK_SECONDS = 0.1
+SPEECH_MAX_SECONDS = 8
+SPEECH_SILENCE_SECONDS = 0.9
+SPEECH_ENERGY_THRESHOLD = 300
+GEMINI_SYSTEM_INSTRUCTION = (
+    "Sei un assistente vocale amichevole. Rispondi in italiano, in modo "
+    "naturale e conciso, perché la risposta verrà letta ad alta voce."
+)
 
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -286,6 +301,115 @@ def speech_worker(speech_queue):
             speech_queue.task_done()
 
 
+def record_speech_phrase():
+    block_size = int(SPEECH_SAMPLE_RATE * SPEECH_BLOCK_SECONDS)
+    blocks = []
+    speech_started = False
+    last_voice_time = None
+    started_at = time.monotonic()
+
+    with sd.InputStream(
+        samplerate=SPEECH_SAMPLE_RATE,
+        channels=1,
+        dtype="int16",
+        blocksize=block_size,
+    ) as stream:
+        while time.monotonic() - started_at < SPEECH_MAX_SECONDS:
+            audio_block, overflowed = stream.read(block_size)
+            if overflowed:
+                print("Warning: microphone audio buffer overflowed.")
+
+            audio_block = audio_block.copy()
+            blocks.append(audio_block)
+            energy = float(np.sqrt(np.mean(audio_block.astype(np.float32) ** 2)))
+            now = time.monotonic()
+
+            if energy >= SPEECH_ENERGY_THRESHOLD:
+                speech_started = True
+                last_voice_time = now
+            elif (
+                speech_started
+                and last_voice_time is not None
+                and now - last_voice_time >= SPEECH_SILENCE_SECONDS
+            ):
+                break
+
+    if not speech_started:
+        return None
+
+    audio_bytes = np.concatenate(blocks, axis=0).tobytes()
+    return sr.AudioData(audio_bytes, SPEECH_SAMPLE_RATE, 2)
+
+
+def assistant_worker(
+    request_queue,
+    status_queue,
+    speech_queue,
+    assistant_busy,
+    api_key,
+):
+    recognizer = sr.Recognizer()
+    recognizer.operation_timeout = 10
+    client = None
+    chat = None
+
+    while True:
+        request = request_queue.get()
+        try:
+            if request is None:
+                return
+
+            if not api_key:
+                status_queue.put(
+                    "Gemini unavailable: set the GEMINI_API_KEY environment variable."
+                )
+                continue
+
+            status_queue.put("Listening... speak now.")
+            audio = record_speech_phrase()
+            if audio is None:
+                status_queue.put("No speech detected. Press V to try again.")
+                continue
+
+            status_queue.put("Transcribing speech...")
+            transcript = recognizer.recognize_google(audio, language="it-IT")
+            print(f"You: {transcript}")
+
+            if client is None:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=30_000),
+                )
+                chat = client.chats.create(
+                    model=GEMINI_MODEL,
+                    config=types.GenerateContentConfig(
+                        system_instruction=GEMINI_SYSTEM_INSTRUCTION,
+                    ),
+                )
+
+            status_queue.put("Gemini is responding...")
+            response = chat.send_message(transcript)
+            answer = (response.text or "").strip()
+            if not answer:
+                raise RuntimeError("Gemini returned an empty response.")
+
+            print(f"Gemini: {answer}")
+            status_queue.put(f"Gemini: {answer[:90]}")
+            speech_queue.put(answer)
+        except sr.UnknownValueError:
+            status_queue.put("Speech was not understood. Press V to try again.")
+        except sr.RequestError as error:
+            print(f"Speech recognition failed: {error}")
+            status_queue.put("Speech recognition failed; check your connection.")
+        except Exception as error:
+            print(f"Voice assistant failed: {error}")
+            status_queue.put("Voice assistant failed; check the console.")
+        finally:
+            if request is not None:
+                assistant_busy.clear()
+            request_queue.task_done()
+
+
 def load_face_recognizer(face_cascade):
     image_extensions = {".jpg", ".jpeg", ".png", ".bmp"}
     image_paths = [
@@ -347,6 +471,19 @@ def draw_status(output, gesture_status):
     )
 
 
+def draw_assistant_status(output, assistant_status):
+    cv2.putText(
+        output,
+        assistant_status[:100],
+        (12, output.shape[0] - 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 0),
+        1,
+        cv2.LINE_AA,
+    )
+
+
 def draw_command_menu(output, width):
     items = (
         "GESTURE COMMANDS",
@@ -356,6 +493,7 @@ def draw_command_menu(output, width):
         "Thumb + middle pinch: no action assigned",
         "Thumb + ring pinch: speak assistance phrase",
         "Thumb + little finger raised: toggle this menu",
+        "Press V: talk to Gemini in Italian",
         "One-hand thumb + index pinch: draw",
         "Both-hand thumb + index pinches: inversion rectangle",
         "One fist: clear drawings and rectangles",
@@ -463,6 +601,23 @@ def main():
     speech_thread.start()
     speech_queue.put(WELCOME_MESSAGE)
 
+    assistant_requests = Queue()
+    assistant_statuses = Queue()
+    assistant_busy = threading.Event()
+    assistant_thread = threading.Thread(
+        target=assistant_worker,
+        args=(
+            assistant_requests,
+            assistant_statuses,
+            speech_queue,
+            assistant_busy,
+            os.getenv("GEMINI_API_KEY"),
+        ),
+        daemon=True,
+    )
+    assistant_thread.start()
+    assistant_status = "Press V to talk to Gemini."
+
     background_mode = False
     both_fists_were_closed = False
     fist_was_closed = False
@@ -484,6 +639,12 @@ def main():
 
     try:
         while True:
+            while True:
+                try:
+                    assistant_status = assistant_statuses.get_nowait()
+                except Empty:
+                    break
+
             success, frame = camera.read()
             if not success:
                 raise RuntimeError("Could not read a frame from the camera.")
@@ -788,15 +949,24 @@ def main():
                 draw_command_menu(output, width)
 
             draw_status(output, gesture_status)
+            draw_assistant_status(output, assistant_status)
             cv2.imshow(WINDOW_NAME, output)
 
             key = cv2.waitKey(1) & 0xFF
             if key == 27:
                 break
+            if key in (ord("v"), ord("V")):
+                if assistant_busy.is_set():
+                    assistant_status = "The voice assistant is busy."
+                else:
+                    assistant_busy.set()
+                    assistant_requests.put(True)
     finally:
         camera.release()
         hand_detector.close()
         segmenter.close()
+        assistant_requests.put(None)
+        assistant_thread.join(timeout=2)
         speech_queue.put(None)
         speech_thread.join(timeout=2)
         cv2.destroyAllWindows()

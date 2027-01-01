@@ -18,7 +18,8 @@ The scripts are separate programs, not modules that need to be run together.
 - Windows 10/11
 - Python 3.10 or 3.11 (use a Python version supported by the installed MediaPipe release)
 - A working webcam
-- Internet access for Edge TTS speech generation in the HUD version
+- Internet access for Edge TTS, speech recognition, and Gemini in the HUD version
+- A Gemini API key to use the HUD voice assistant
 
 Create and activate a virtual environment, then install the shared and HUD dependencies:
 
@@ -26,10 +27,19 @@ Create and activate a virtual environment, then install the shared and HUD depen
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install mediapipe opencv-contrib-python numpy edge-tts playsound==1.2.2
+python -m pip install mediapipe opencv-contrib-python numpy edge-tts playsound==1.2.2 google-genai SpeechRecognition sounddevice
 ```
 
 `opencv-contrib-python` provides the `cv2.face` module used by the face-recognition demo. Do not install it alongside `opencv-python` in the same environment; they both provide the `cv2` package.
+
+Before starting the HUD, set your Gemini API key in the current PowerShell window:
+
+```powershell
+$env:GEMINI_API_KEY = "YOUR_GEMINI_API_KEY"
+python hand_tracking_HUD/hand_tracking_hud.py
+```
+
+Get an API key from [Google AI Studio](https://aistudio.google.com/app/apikey). Keep it private: do not paste it into the Python file or commit it to GitHub. The environment variable above applies only to the current PowerShell window.
 
 ## Model and image files
 
@@ -80,6 +90,7 @@ Press **Esc** in the OpenCV window to exit. Camera index and capture size are co
 - Thumb and middle finger pinched: no command is assigned yet.
 - Thumb and ring finger pinched: speak the configured assistance phrase.
 - Thumb and little finger raised: open or close the command menu.
+- Press **V**: record one Italian utterance, send its transcription to Gemini, and speak Gemini's reply. Pause briefly when you finish speaking; press **V** again for the next turn.
 - The command menu lists the gestures and actions available in the HUD.
 - Pinch thumb and index with one hand: draw with either hand.
 - Pinch thumb and index with both hands: create a color-inverting rectangle.
@@ -88,7 +99,7 @@ Press **Esc** in the OpenCV window to exit. Camera index and capture size are co
 - Press **Esc** to exit.
 
 The hand gestures use landmark heuristics and may need good lighting, a clear view of the hand, and calibration for different orientations.
-The HUD sends only the fixed greeting and recognized words to Microsoft's Edge TTS service; speech generation requires Internet access.
+The voice assistant records from the default microphone only after **V** is pressed. It sends the audio to Google's speech-recognition service for transcription, then sends the recognized text to Gemini. Gemini replies are spoken using Microsoft's Edge TTS service. These features require Internet access; Gemini usage may be subject to the account's API limits and billing terms.
 
 ## Known limitations
 
