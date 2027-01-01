@@ -8,8 +8,20 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-MODEL_PATH = REPOSITORY_ROOT / "hand_landmarker.task"
+SCRIPT_DIR = Path(__file__).resolve().parent
+ASSET_SEARCH_DIRS = (
+    SCRIPT_DIR,
+    SCRIPT_DIR.parent,
+    Path.cwd(),
+)
+MODEL_PATH = next(
+    (
+        directory / "hand_landmarker.task"
+        for directory in ASSET_SEARCH_DIRS
+        if (directory / "hand_landmarker.task").is_file()
+    ),
+    SCRIPT_DIR / "hand_landmarker.task",
+)
 CAMERA_INDEX = 1
 CAPTURE_SIZE = (800, 600)
 WINDOW_NAME = "Hand Tracking"

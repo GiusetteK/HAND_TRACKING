@@ -41,6 +41,10 @@ Put these files in the repository root:
 - `background.jpg` — the replacement background used by the HUD program.
 - `face_reference/` — a folder containing several clear photos of the same person for the HUD demo.
 
+The scripts search for assets first next to the script, then in the repository root,
+and finally in the directory from which the script was launched. This also supports
+running a copied script directly from another folder.
+
 Download [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) for hand detection.
 Download [`selfie_segmenter.tflite`](https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite) for the HUD background effect; it outputs the person/background category mask expected by the script.
 Use a locally stored background image in JPEG format.

@@ -17,11 +17,31 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-HAND_MODEL = REPOSITORY_ROOT / "hand_landmarker.task"
-SEGMENTATION_MODEL = REPOSITORY_ROOT / "selfie_segmenter.tflite"
-BACKGROUND_IMAGE = REPOSITORY_ROOT / "background.jpg"
-FACE_REFERENCE_DIR = REPOSITORY_ROOT / "face_reference"
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPOSITORY_ROOT = SCRIPT_DIR.parent
+ASSET_SEARCH_DIRS = (SCRIPT_DIR, REPOSITORY_ROOT, Path.cwd())
+
+
+def resolve_asset(filename):
+    for directory in ASSET_SEARCH_DIRS:
+        candidate = directory / filename
+        if candidate.is_file():
+            return candidate
+    return SCRIPT_DIR / filename
+
+
+def resolve_directory(directory_name):
+    for directory in ASSET_SEARCH_DIRS:
+        candidate = directory / directory_name
+        if candidate.is_dir():
+            return candidate
+    return SCRIPT_DIR / directory_name
+
+
+HAND_MODEL = resolve_asset("hand_landmarker.task")
+SEGMENTATION_MODEL = resolve_asset("selfie_segmenter.tflite")
+BACKGROUND_IMAGE = resolve_asset("background.jpg")
+FACE_REFERENCE_DIR = resolve_directory("face_reference")
 
 CAMERA_INDEX = 1
 CAMERA_SIZE = (800, 600)
