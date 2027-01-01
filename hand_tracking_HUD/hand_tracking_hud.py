@@ -7,16 +7,15 @@ import os
 import tempfile
 import threading
 import time
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 
 import cv2
 import edge_tts
+from elevenlabs import ElevenLabs
+from elevenlabs.conversational_ai.conversation import AudioInterface, Conversation
 import mediapipe as mp
 import numpy as np
 import sounddevice as sd
-import speech_recognition as sr
-from google import genai
-from google.genai import types
 from playsound import playsound
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -70,16 +69,10 @@ VOICE_NAME = "it-IT-ElsaNeural"
 VOICE_RATE = "-15%"
 WELCOME_MESSAGE = "Bentornato Signore, HUD pronto."
 ASSISTANCE_MESSAGE = "Salve Signore, come posso esserti utile?"
-GEMINI_MODEL = "gemini-2.5-flash"
+ELEVENLABS_API_KEY_ENV = "ELEVENLABS_API_KEY"
+ELEVENLABS_AGENT_ID_ENV = "ELEVENLABS_AGENT_ID"
 SPEECH_SAMPLE_RATE = 16000
-SPEECH_BLOCK_SECONDS = 0.1
-SPEECH_MAX_SECONDS = 8
-SPEECH_SILENCE_SECONDS = 0.9
-SPEECH_ENERGY_THRESHOLD = 300
-GEMINI_SYSTEM_INSTRUCTION = (
-    "Sei un assistente vocale amichevole. Rispondi in italiano, in modo "
-    "naturale e conciso, perché la risposta verrà letta ad alta voce."
-)
+CONVERSATION_BLOCK_SAMPLES = 4000
 
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -301,113 +294,220 @@ def speech_worker(speech_queue):
             speech_queue.task_done()
 
 
-def record_speech_phrase():
-    block_size = int(SPEECH_SAMPLE_RATE * SPEECH_BLOCK_SECONDS)
-    blocks = []
-    speech_started = False
-    last_voice_time = None
-    started_at = time.monotonic()
+class HUDAudioInterface(AudioInterface):
+    """Streams microphone audio to ElevenLabs and plays its audio responses."""
 
-    with sd.InputStream(
-        samplerate=SPEECH_SAMPLE_RATE,
-        channels=1,
-        dtype="int16",
-        blocksize=block_size,
-    ) as stream:
-        while time.monotonic() - started_at < SPEECH_MAX_SECONDS:
-            audio_block, overflowed = stream.read(block_size)
-            if overflowed:
-                print("Warning: microphone audio buffer overflowed.")
+    def __init__(self, status_queue):
+        self.status_queue = status_queue
+        self._input_callback = None
+        self._listening = threading.Event()
+        self._stopping = threading.Event()
+        self._input_audio = Queue(maxsize=20)
+        self._output_audio = Queue()
+        self._input_stream = None
+        self._output_stream = None
+        self._input_thread = None
+        self._output_thread = None
+        self.ready = threading.Event()
 
-            audio_block = audio_block.copy()
-            blocks.append(audio_block)
-            energy = float(np.sqrt(np.mean(audio_block.astype(np.float32) ** 2)))
-            now = time.monotonic()
+    def start(self, input_callback):
+        self._input_callback = input_callback
+        self._stopping.clear()
+        try:
+            self._output_stream = sd.RawOutputStream(
+                samplerate=SPEECH_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=CONVERSATION_BLOCK_SAMPLES,
+            )
+            self._output_stream.start()
+            self._output_thread = threading.Thread(
+                target=self._play_audio,
+                daemon=True,
+            )
+            self._output_thread.start()
+            self._input_thread = threading.Thread(
+                target=self._send_audio,
+                daemon=True,
+            )
+            self._input_thread.start()
+            self._input_stream = sd.InputStream(
+                samplerate=SPEECH_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=CONVERSATION_BLOCK_SAMPLES,
+                callback=self._capture_audio,
+            )
+            self._input_stream.start()
+            self.ready.set()
+        except Exception:
+            self.stop()
+            raise
 
-            if energy >= SPEECH_ENERGY_THRESHOLD:
-                speech_started = True
-                last_voice_time = now
-            elif (
-                speech_started
-                and last_voice_time is not None
-                and now - last_voice_time >= SPEECH_SILENCE_SECONDS
-            ):
-                break
+    def set_listening(self, enabled):
+        if enabled:
+            self._clear_queue(self._input_audio)
+            self._listening.set()
+        else:
+            self._listening.clear()
+            self._clear_queue(self._input_audio)
 
-    if not speech_started:
-        return None
+    def _capture_audio(self, audio, _frames, _time_info, status):
+        if status:
+            self.status_queue.put(f"Microphone: {status}")
+        if not self._listening.is_set():
+            return
+        try:
+            self._input_audio.put_nowait(audio.copy().tobytes())
+        except Full:
+            self.status_queue.put("Microphone buffer is full; check the connection.")
 
-    audio_bytes = np.concatenate(blocks, axis=0).tobytes()
-    return sr.AudioData(audio_bytes, SPEECH_SAMPLE_RATE, 2)
+    def _send_audio(self):
+        while not self._stopping.is_set():
+            try:
+                audio = self._input_audio.get(timeout=0.1)
+            except Empty:
+                continue
+            try:
+                if self._listening.is_set() and self._input_callback is not None:
+                    self._input_callback(audio)
+            except Exception as error:
+                print(f"Could not send microphone audio: {error}")
+                self.status_queue.put("Microphone streaming failed; check the console.")
+            finally:
+                self._input_audio.task_done()
+
+    def output(self, audio):
+        if not self._stopping.is_set():
+            self._output_audio.put(audio)
+
+    def _play_audio(self):
+        while not self._stopping.is_set() or not self._output_audio.empty():
+            try:
+                audio = self._output_audio.get(timeout=0.1)
+            except Empty:
+                continue
+            try:
+                if self._output_stream is not None:
+                    self._output_stream.write(audio)
+            except Exception as error:
+                if not self._stopping.is_set():
+                    print(f"Could not play ElevenLabs audio: {error}")
+                    self.status_queue.put("Audio playback failed; check the console.")
+            finally:
+                self._output_audio.task_done()
+
+    def interrupt(self):
+        self._clear_queue(self._output_audio)
+        if self._output_stream is not None:
+            self._output_stream.abort()
+            self._output_stream.start()
+
+    @staticmethod
+    def _clear_queue(audio_queue):
+        while True:
+            try:
+                audio_queue.get_nowait()
+            except Empty:
+                return
+            else:
+                audio_queue.task_done()
+
+    def stop(self):
+        self.set_listening(False)
+        self._stopping.set()
+        self._clear_queue(self._output_audio)
+        if self._input_stream is not None:
+            self._input_stream.stop()
+            self._input_stream.close()
+        if self._output_stream is not None:
+            self._output_stream.abort()
+            self._output_stream.close()
+        for thread in (self._input_thread, self._output_thread):
+            if thread is not None:
+                thread.join(timeout=2)
 
 
 def assistant_worker(
     request_queue,
     status_queue,
-    speech_queue,
     assistant_busy,
     api_key,
+    agent_id,
 ):
-    recognizer = sr.Recognizer()
-    recognizer.operation_timeout = 10
-    client = None
-    chat = None
+    conversation = None
+    audio_interface = None
 
-    while True:
-        request = request_queue.get()
-        try:
-            if request is None:
-                return
+    def on_agent_response(text):
+        print(f"ElevenLabs: {text}")
+        status_queue.put(f"ElevenLabs: {text[:90]}")
+        audio_interface.set_listening(False)
+        assistant_busy.clear()
 
-            if not api_key:
-                status_queue.put(
-                    "Gemini unavailable: set the GEMINI_API_KEY environment variable."
-                )
-                continue
+    def on_user_transcript(text):
+        print(f"You: {text}")
+        status_queue.put(f"You: {text[:90]}")
 
-            status_queue.put("Listening... speak now.")
-            audio = record_speech_phrase()
-            if audio is None:
-                status_queue.put("No speech detected. Press V to try again.")
-                continue
+    def on_disconnect(details):
+        audio_interface.set_listening(False)
+        status_queue.put(f"ElevenLabs disconnected: {details}")
+        assistant_busy.clear()
 
-            status_queue.put("Transcribing speech...")
-            transcript = recognizer.recognize_google(audio, language="it-IT")
-            print(f"You: {transcript}")
+    try:
+        while True:
+            request = request_queue.get()
+            try:
+                if request is None:
+                    return
 
-            if client is None:
-                client = genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(timeout=30_000),
-                )
-                chat = client.chats.create(
-                    model=GEMINI_MODEL,
-                    config=types.GenerateContentConfig(
-                        system_instruction=GEMINI_SYSTEM_INSTRUCTION,
-                    ),
-                )
+                if not api_key or not agent_id:
+                    missing = []
+                    if not api_key:
+                        missing.append(ELEVENLABS_API_KEY_ENV)
+                    if not agent_id:
+                        missing.append(ELEVENLABS_AGENT_ID_ENV)
+                    status_queue.put(
+                        "Set these environment variables: " + ", ".join(missing)
+                    )
+                    continue
 
-            status_queue.put("Gemini is responding...")
-            response = chat.send_message(transcript)
-            answer = (response.text or "").strip()
-            if not answer:
-                raise RuntimeError("Gemini returned an empty response.")
+                if conversation is None:
+                    status_queue.put("Connecting to ElevenLabs...")
+                    client = ElevenLabs(api_key=api_key)
+                    audio_interface = HUDAudioInterface(status_queue)
+                    conversation = Conversation(
+                        client=client,
+                        agent_id=agent_id,
+                        requires_auth=True,
+                        audio_interface=audio_interface,
+                        callback_agent_response=on_agent_response,
+                        callback_user_transcript=on_user_transcript,
+                        callback_disconnect=on_disconnect,
+                    )
+                    conversation.start_session()
+                    if not audio_interface.ready.wait(timeout=15):
+                        raise RuntimeError(
+                            "Timed out while opening the ElevenLabs audio session."
+                        )
+                else:
+                    conversation.register_user_activity()
 
-            print(f"Gemini: {answer}")
-            status_queue.put(f"Gemini: {answer[:90]}")
-            speech_queue.put(answer)
-        except sr.UnknownValueError:
-            status_queue.put("Speech was not understood. Press V to try again.")
-        except sr.RequestError as error:
-            print(f"Speech recognition failed: {error}")
-            status_queue.put("Speech recognition failed; check your connection.")
-        except Exception as error:
-            print(f"Voice assistant failed: {error}")
-            status_queue.put("Voice assistant failed; check the console.")
-        finally:
-            if request is not None:
+                audio_interface.set_listening(True)
+                status_queue.put("Listening to ElevenLabs. Speak now.")
+            except Exception as error:
+                print(f"ElevenLabs conversation failed: {error}")
+                status_queue.put("ElevenLabs failed; check the key, agent ID, and console.")
                 assistant_busy.clear()
-            request_queue.task_done()
+                if conversation is not None:
+                    conversation.end_session()
+                    conversation = None
+                    audio_interface = None
+            finally:
+                request_queue.task_done()
+    finally:
+        if conversation is not None:
+            conversation.end_session()
+            conversation.wait_for_session_end()
 
 
 def load_face_recognizer(face_cascade):
@@ -493,7 +593,7 @@ def draw_command_menu(output, width):
         "Thumb + middle pinch: no action assigned",
         "Thumb + ring pinch: speak assistance phrase",
         "Thumb + little finger raised: toggle this menu",
-        "Press V: talk to Gemini in Italian",
+        "Press V: talk to the ElevenLabs agent",
         "One-hand thumb + index pinch: draw",
         "Both-hand thumb + index pinches: inversion rectangle",
         "One fist: clear drawings and rectangles",
@@ -609,14 +709,14 @@ def main():
         args=(
             assistant_requests,
             assistant_statuses,
-            speech_queue,
             assistant_busy,
-            os.getenv("GEMINI_API_KEY"),
+            os.getenv(ELEVENLABS_API_KEY_ENV),
+            os.getenv(ELEVENLABS_AGENT_ID_ENV),
         ),
         daemon=True,
     )
     assistant_thread.start()
-    assistant_status = "Press V to talk to Gemini."
+    assistant_status = "Press V to talk to the ElevenLabs agent."
 
     background_mode = False
     both_fists_were_closed = False
