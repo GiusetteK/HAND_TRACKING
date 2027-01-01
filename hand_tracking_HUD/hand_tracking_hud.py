@@ -349,17 +349,35 @@ def draw_status(output, gesture_status):
 
 def draw_command_menu(output, width):
     items = (
-        "Thumb + middle: no command assigned",
-        "Thumb + ring: speak assistance phrase",
-        "Thumb + little raised: toggle menu",
+        "GESTURE COMMANDS",
+        "Horizontal thumb: say I",
+        "Index finger raised: say YOU",
+        "Thumb, index + middle raised: say HE",
+        "Thumb + middle pinch: no action assigned",
+        "Thumb + ring pinch: speak assistance phrase",
+        "Thumb + little finger raised: toggle this menu",
+        "One-hand thumb + index pinch: draw",
+        "Both-hand thumb + index pinches: inversion rectangle",
+        "One fist: clear drawings and rectangles",
+        "Two fists: toggle replacement background",
+        "Esc: exit",
     )
-    panel_x = max(12, width - 410)
-    panel_y = 20
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.39
+    line_height = 22
+    max_text_width = max(
+        cv2.getTextSize(item, font, font_scale, 1)[0][0]
+        for item in items
+    )
+    panel_width = min(width - 16, max_text_width + 20)
+    panel_x = max(8, width - panel_width - 8)
+    panel_y = 12
+    panel_height = 14 + line_height * len(items)
 
     cv2.rectangle(
         output,
-        (panel_x - 10, panel_y - 10),
-        (width - 10, panel_y + 92),
+        (panel_x, panel_y),
+        (panel_x + panel_width, panel_y + panel_height),
         (20, 20, 20),
         -1,
     )
@@ -367,11 +385,11 @@ def draw_command_menu(output, width):
         cv2.putText(
             output,
             item,
-            (panel_x, panel_y + 18 + index * 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (255, 255, 255),
-            1,
+            (panel_x + 10, panel_y + 20 + index * line_height),
+            font,
+            font_scale,
+            (0, 255, 255) if index == 0 else (255, 255, 255),
+            2 if index == 0 else 1,
             cv2.LINE_AA,
         )
 

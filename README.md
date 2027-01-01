@@ -9,7 +9,7 @@ Each folder contains one focused script.
 | --- | --- | --- |
 | [`hand_tracking`](hand_tracking/hand_tracking.py) | Hand tracking | Detects up to two hands and draws their landmarks and connections. |
 | [`hand_tracking_drawing`](hand_tracking_drawing/hand_tracking_drawing.py) | Gesture drawing | Draws with either hand, creates an inverted-color rectangle with two pinches, and clears with a fist. |
-| [`hand_tracking_HUD`](hand_tracking_HUD/hand_tracking_hud.py) | Interactive HUD | Displays hand-sign words, speaks them, recognizes a face from local reference photos, and toggles a replacement background. |
+| [`hand_tracking_HUD`](hand_tracking_HUD/hand_tracking_hud.py) | Interactive HUD | Combines hand-sign speech, gesture drawing, face recognition from local reference photos, and a replacement background. |
 
 The scripts are separate programs, not modules that need to be run together.
 
@@ -80,6 +80,7 @@ Press **Esc** in the OpenCV window to exit. Camera index and capture size are co
 - Thumb and middle finger pinched: no command is assigned yet.
 - Thumb and ring finger pinched: speak the configured assistance phrase.
 - Thumb and little finger raised: open or close the command menu.
+- The command menu lists the gestures and actions available in the HUD.
 - Pinch thumb and index with one hand: draw with either hand.
 - Pinch thumb and index with both hands: create a color-inverting rectangle.
 - Close one fist: clear the drawing and rectangles.
