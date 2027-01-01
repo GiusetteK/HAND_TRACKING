@@ -53,6 +53,9 @@ FACE_MATCH_DISTANCE = 75
 FACE_DETECTION_INTERVAL = 5
 FACE_BOX_THICKNESS = 1
 
+DRAW_COLOR = (255, 0, 0)  # BGR blue
+DRAW_THICKNESS = 4
+RECTANGLE_THICKNESS = 2
 SMOOTHING_ALPHA = 0.35
 COMMAND_HOLD_SECONDS = 0.45
 WORD_HOLD_SECONDS = 0.35
@@ -88,6 +91,18 @@ def smooth_point(previous, current):
 
 def is_closed_fist(hand, width, height):
     wrist = to_pixel(hand[0], width, height)
+    thumb_tip = to_pixel(hand[4], width, height)
+    thumb_joint = to_pixel(hand[3], width, height)
+    index_base = to_pixel(hand[5], width, height)
+
+    # Do not treat an extended thumb-index pinch as a fist.
+    thumb_extended = (
+        math.dist(thumb_tip, index_base)
+        > math.dist(thumb_joint, index_base) * 1.15
+    )
+    if thumb_extended:
+        return False
+
     folded = 0
     for tip_id, joint_id in ((8, 6), (12, 10), (16, 14), (20, 18)):
         tip = to_pixel(hand[tip_id], width, height)
@@ -180,14 +195,51 @@ def recognize_command_gesture(hand, width, height):
         and math.dist(little_tip, wrist)
         > math.dist(little_joint, wrist) * 1.08
     )
+    index_folded = finger_is_folded(points, 8, 6, wrist)
     middle_folded = finger_is_folded(points, 12, 10, wrist)
     ring_folded = finger_is_folded(points, 16, 14, wrist)
 
     if thumb_ring:
         return "SAY"
-    if thumb_up and little_up and index_folded and middle_folded and ring_folded:
+    if (
+        thumb_up
+        and little_up
+        and index_folded
+        and middle_folded
+        and ring_folded
+    ):
         return "LIST"
     return None
+
+
+def rectangle_corners(point_a, point_b):
+    return (
+        min(point_a[0], point_b[0]),
+        min(point_a[1], point_b[1]),
+        max(point_a[0], point_b[0]),
+        max(point_a[1], point_b[1]),
+    )
+
+
+def draw_rectangle(image, point_a, point_b):
+    x1, y1, x2, y2 = rectangle_corners(point_a, point_b)
+    cv2.rectangle(
+        image,
+        (x1, y1),
+        (x2, y2),
+        DRAW_COLOR,
+        RECTANGLE_THICKNESS,
+        cv2.LINE_AA,
+    )
+
+
+def invert_rectangle(image, point_a, point_b):
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = rectangle_corners(point_a, point_b)
+    x1, x2 = max(0, x1), min(width, x2)
+    y1, y2 = max(0, y1), min(height, y2)
+    if x1 < x2 and y1 < y2:
+        image[y1:y2, x1:x2] = cv2.bitwise_not(image[y1:y2, x1:x2])
 
 
 def replace_background(frame, mp_image, segmenter, background):
@@ -397,6 +449,11 @@ def main():
     both_fists_were_closed = False
     fist_was_closed = False
     menu_open = False
+    draw_canvas = None
+    previous_draw_points = {}
+    inverted_rectangles = []
+    active_rectangle = None
+    wait_for_pinch_release = False
     candidate_command = None
     candidate_command_since = 0.0
     last_command = None
@@ -406,7 +463,6 @@ def main():
     last_word_seen = 0.0
     frame_count = 0
     cached_faces = []
-    clear_overlay_requested = False
 
     try:
         while True:
@@ -417,6 +473,8 @@ def main():
             frame = cv2.flip(frame, 1)
             height, width = frame.shape[:2]
             frame_count += 1
+            if draw_canvas is None or draw_canvas.shape != frame.shape:
+                draw_canvas = np.zeros_like(frame)
 
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(
@@ -428,6 +486,9 @@ def main():
             fists = {}
             words = []
             commands = []
+            pinches = {}
+            hands_by_side = {}
+            pinch_limit = max(25, int(width * 0.04))
 
             for i, hand in enumerate(hand_result.hand_landmarks):
                 handedness = hand_result.handedness[i]
@@ -441,7 +502,19 @@ def main():
                     if SWAP_HANDEDNESS
                     else detected_side
                 )
+                hands_by_side[side] = hand
                 fists[side] = is_closed_fist(hand, width, height)
+
+                thumb = to_pixel(hand[4], width, height)
+                index_tip = to_pixel(hand[8], width, height)
+                if (
+                    math.dist(thumb, index_tip) < pinch_limit
+                    and not fists[side]
+                ):
+                    pinches[side] = (
+                        (thumb[0] + index_tip[0]) // 2,
+                        (thumb[1] + index_tip[1]) // 2,
+                    )
 
                 word = recognize_word_gesture(hand, width, height)
                 if word:
@@ -507,12 +580,79 @@ def main():
             both_fists_were_closed = both_fists
 
             any_fist = any(fists.values())
-            if any_fist and not fist_was_closed:
+            if any_fist and not both_fists and not fist_was_closed:
+                draw_canvas[:] = 0
+                inverted_rectangles.clear()
+                active_rectangle = None
+                previous_draw_points.clear()
                 menu_open = False
                 words = []
                 commands = []
-                cached_faces = []
             fist_was_closed = any_fist
+
+            both_pinching = "Left" in pinches and "Right" in pinches
+            if both_fists or any_fist:
+                active_rectangle = None
+                previous_draw_points.clear()
+                wait_for_pinch_release = True
+            elif active_rectangle is not None:
+                if both_pinching:
+                    active_rectangle = (
+                        pinches["Left"],
+                        pinches["Right"],
+                    )
+                else:
+                    point_a, point_b = active_rectangle
+                    if (
+                        abs(point_a[0] - point_b[0]) > 5
+                        and abs(point_a[1] - point_b[1]) > 5
+                    ):
+                        inverted_rectangles.append((point_a, point_b))
+                        draw_rectangle(draw_canvas, point_a, point_b)
+                    active_rectangle = None
+                    wait_for_pinch_release = True
+                previous_draw_points.clear()
+            elif wait_for_pinch_release:
+                if not pinches:
+                    wait_for_pinch_release = False
+                previous_draw_points.clear()
+            elif both_pinching:
+                active_rectangle = (
+                    pinches["Left"],
+                    pinches["Right"],
+                )
+                previous_draw_points.clear()
+            elif len(pinches) == 1:
+                drawing_side = next(iter(pinches))
+                index_tip = to_pixel(
+                    hands_by_side[drawing_side][8],
+                    width,
+                    height,
+                )
+                previous = previous_draw_points.get(drawing_side)
+                current = smooth_point(previous, index_tip)
+
+                if previous is None:
+                    cv2.circle(
+                        draw_canvas,
+                        current,
+                        3,
+                        DRAW_COLOR,
+                        -1,
+                        cv2.LINE_AA,
+                    )
+                else:
+                    cv2.line(
+                        draw_canvas,
+                        previous,
+                        current,
+                        DRAW_COLOR,
+                        DRAW_THICKNESS,
+                        cv2.LINE_AA,
+                    )
+                previous_draw_points = {drawing_side: current}
+            else:
+                previous_draw_points.clear()
 
             if both_fists:
                 gesture_status = "background toggle"
@@ -559,6 +699,15 @@ def main():
                 )
             else:
                 output = frame.copy()
+
+            for point_a, point_b in inverted_rectangles:
+                invert_rectangle(output, point_a, point_b)
+
+            drawing_mask = np.any(draw_canvas != 0, axis=2)
+            output[drawing_mask] = draw_canvas[drawing_mask]
+
+            if active_rectangle is not None:
+                draw_rectangle(output, *active_rectangle)
 
             if not background_mode:
                 for x, y, face_width, face_height, is_known in cached_faces:
