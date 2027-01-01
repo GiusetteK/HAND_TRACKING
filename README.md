@@ -104,6 +104,7 @@ Keep the integrated terminal open while running the HUD; its environment variabl
 ### Drawing version
 
 - Pinch thumb and index on either hand to draw with that hand.
+- Draw a line at least about 90 pixels long, then hold the pinching hand still for about 0.7 seconds to straighten a roughly straight stroke.
 - Pinch thumb and index on both hands to preview a rectangle; release to commit it.
 - The rectangle's interior has inverted colors.
 - Close a fist to clear the drawing and rectangles.
@@ -119,6 +120,7 @@ Keep the integrated terminal open while running the HUD; its environment variabl
 - Press **V**: start or resume a voice turn with the ElevenLabs agent. The HUD streams microphone audio while listening and plays the agent's spoken reply. Press **V** again to speak after the reply.
 - The command menu lists the gestures and actions available in the HUD.
 - Pinch thumb and index with one hand: draw with either hand.
+- Hold still for about 0.7 seconds at the end of a long, roughly straight line to straighten the stroke.
 - Pinch thumb and index with both hands: create a color-inverting rectangle.
 - Close one fist: clear the drawing and rectangles.
 - Close both fists to toggle the replacement background.

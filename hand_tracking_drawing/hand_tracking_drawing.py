@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import math
+import time
 
 import cv2
 import mediapipe as mp
@@ -32,6 +33,11 @@ DRAW_COLOR = (255, 0, 0)  # BGR blue
 LINE_THICKNESS = 4
 RECTANGLE_THICKNESS = 2
 SMOOTHING_ALPHA = 0.35
+STRAIGHTEN_MIN_LENGTH = 90
+STRAIGHTEN_STILL_RADIUS = 8
+STRAIGHTEN_HOLD_SECONDS = 0.7
+STRAIGHT_STROKE_RATIO = 0.88
+STROKE_POINT_SPACING = 3
 SWAP_HANDEDNESS = True
 
 HAND_CONNECTIONS = (
@@ -55,6 +61,45 @@ def smooth_point(previous, current):
     return (
         int(alpha * current[0] + (1 - alpha) * previous[0]),
         int(alpha * current[1] + (1 - alpha) * previous[1]),
+    )
+
+
+def draw_stroke(image, points):
+    if len(points) == 1:
+        cv2.circle(image, points[0], 3, DRAW_COLOR, -1, cv2.LINE_AA)
+        return
+
+    for start, end in zip(points, points[1:]):
+        cv2.line(
+            image, start, end,
+            DRAW_COLOR, LINE_THICKNESS, cv2.LINE_AA,
+        )
+
+
+def stroke_length(points):
+    return sum(
+        math.dist(start, end)
+        for start, end in zip(points, points[1:])
+    )
+
+
+def is_straight_stroke(points):
+    if len(points) < 2:
+        return False
+
+    length = stroke_length(points)
+    direct_distance = math.dist(points[0], points[-1])
+    return (
+        direct_distance >= STRAIGHTEN_MIN_LENGTH
+        and length > 0
+        and direct_distance / length >= STRAIGHT_STROKE_RATIO
+    )
+
+
+def should_straighten_stroke(points, stationary_seconds):
+    return (
+        stationary_seconds >= STRAIGHTEN_HOLD_SECONDS
+        and is_straight_stroke(points)
     )
 
 
@@ -132,6 +177,10 @@ def main():
     rectangles = []
     active_rectangle = None
     wait_for_pinch_release = False
+    active_stroke = []
+    active_stroke_side = None
+    stationary_anchor = None
+    stationary_since = None
 
     try:
         while True:
@@ -141,6 +190,7 @@ def main():
 
             frame = cv2.flip(frame, 1)
             height, width = frame.shape[:2]
+            now = time.monotonic()
             if canvas is None or canvas.shape != frame.shape:
                 canvas = np.zeros_like(frame)
 
@@ -193,6 +243,10 @@ def main():
                     canvas[:] = 0
                     rectangles.clear()
                 previous_points.clear()
+                active_stroke = []
+                active_stroke_side = None
+                stationary_anchor = None
+                stationary_since = None
                 active_rectangle = None
                 wait_for_pinch_release = True
 
@@ -218,24 +272,54 @@ def main():
                 previous_points.clear()
 
             elif both_pinching:
+                draw_stroke(canvas, active_stroke)
+                active_stroke = []
+                active_stroke_side = None
+                stationary_anchor = None
+                stationary_since = None
                 active_rectangle = (pinches["Left"], pinches["Right"])
                 previous_points.clear()
 
             elif len(pinches) == 1:
                 side = next(iter(pinches))
-                tip = to_pixel(hands[side][8], width, height)
-                previous = previous_points.get(side)
-                tip = smooth_point(previous, tip)
+                raw_tip = to_pixel(hands[side][8], width, height)
+                tip = smooth_point(previous_points.get(side), raw_tip)
 
-                if previous is None:
-                    cv2.circle(canvas, tip, 3, DRAW_COLOR, -1, cv2.LINE_AA)
+                if active_stroke_side != side:
+                    draw_stroke(canvas, active_stroke)
+                    active_stroke = [tip]
+                    active_stroke_side = side
+                    stationary_anchor = tip
+                    stationary_since = now
                 else:
-                    cv2.line(
-                        canvas, previous, tip,
-                        DRAW_COLOR, LINE_THICKNESS, cv2.LINE_AA,
-                    )
+                    if math.dist(tip, stationary_anchor) > STRAIGHTEN_STILL_RADIUS:
+                        stationary_anchor = tip
+                        stationary_since = now
+                    if (
+                        math.dist(tip, active_stroke[-1])
+                        >= STROKE_POINT_SPACING
+                    ):
+                        active_stroke.append(tip)
+
+                    if (
+                        stationary_since is not None
+                        and should_straighten_stroke(
+                            active_stroke,
+                            now - stationary_since,
+                        )
+                    ):
+                        draw_stroke(canvas, (active_stroke[0], tip))
+                        active_stroke = [tip]
+                        stationary_anchor = tip
+                        stationary_since = now
+
                 previous_points = {side: tip}
             else:
+                draw_stroke(canvas, active_stroke)
+                active_stroke = []
+                active_stroke_side = None
+                stationary_anchor = None
+                stationary_since = None
                 previous_points.clear()
 
             fist_states = fists.copy()
@@ -249,6 +333,8 @@ def main():
 
             if active_rectangle is not None:
                 draw_rectangle(output, *active_rectangle)
+
+            draw_stroke(output, active_stroke)
 
             for hand in result.hand_landmarks:
                 points = [to_pixel(point, width, height) for point in hand]
