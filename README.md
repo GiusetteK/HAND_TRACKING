@@ -74,6 +74,31 @@ python hand_tracking_HUD/hand_tracking_hud.py
 
 Press **Esc** in the OpenCV window to exit. Camera index and capture size are configured near the top of each script. The camera may choose a different resolution if it does not support the requested one.
 
+## Run the HUD from VS Code
+
+1. Open the cloned `HAND_TRACKING` project folder in VS Code.
+2. Open the Command Palette with **Ctrl+Shift+P**, select **Python: Select Interpreter**, and choose the virtual environment where the project dependencies are installed. For the setup above, this is usually `.venv\Scripts\python.exe`. If you are using an existing environment outside the repository, select its `python.exe` instead.
+3. Open **Terminal → New Terminal**. Set the ElevenLabs credentials in that integrated PowerShell terminal:
+
+   ```powershell
+   $env:ELEVENLABS_API_KEY = "YOUR_ELEVENLABS_API_KEY"
+   $env:ELEVENLABS_AGENT_ID = "YOUR_AGENT_ID"
+   ```
+
+4. Open `hand_tracking_HUD\hand_tracking_hud.py` and select **Run Python File**. You can also launch it from the integrated terminal:
+
+   ```powershell
+   python .\hand_tracking_HUD\hand_tracking_hud.py
+   ```
+
+If PowerShell blocks virtual-environment activation, you can still run the script with the selected interpreter's full path, without activating the environment:
+
+```powershell
+& "C:\path\to\your\venv\Scripts\python.exe" ".\hand_tracking_HUD\hand_tracking_hud.py"
+```
+
+Keep the integrated terminal open while running the HUD; its environment variables are temporary and must be set again in a new terminal. Do not save API keys in the script, settings, or source control.
+
 ## Gesture controls
 
 ### Drawing version
