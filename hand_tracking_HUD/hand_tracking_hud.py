@@ -60,8 +60,8 @@ SWAP_HANDEDNESS = True
 
 VOICE_NAME = "it-IT-ElsaNeural"
 VOICE_RATE = "-15%"
-WELCOME_MESSAGE = "Welcome back, sir. HUD ready."
-ASSISTANCE_MESSAGE = "Hello sir, how can I help you?"
+WELCOME_MESSAGE = "Bentornato Signore, HUD pronto."
+ASSISTANCE_MESSAGE = "Salve Signore, come posso esserti utile?"
 
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -174,10 +174,6 @@ def recognize_command_gesture(hand, width, height):
     thumb_middle = math.dist(thumb, middle_tip) < pinch_limit
     thumb_ring = math.dist(thumb, ring_tip) < pinch_limit
 
-    middle_down = (
-        middle_tip[1] >= middle_joint[1]
-        and ring_tip[1] >= ring_joint[1]
-    )
     thumb_up = (
         thumb[1] < points[3][1] - 0.08 * scale
         and math.dist(thumb, wrist) > math.dist(points[3], wrist) * 1.08
@@ -197,8 +193,6 @@ def recognize_command_gesture(hand, width, height):
         return "SAY"
     if thumb_up and little_up and index_folded and middle_folded and ring_folded:
         return "LIST"
-    if middle_down:
-        return "EXIT"
     return None
 
 
@@ -311,7 +305,6 @@ def draw_command_menu(output, width):
     items = (
         "Thumb + middle: toggle menu",
         "Thumb + ring: speak assistance phrase",
-        "Middle + ring down: exit",
         "Thumb + little raised: toggle command list",
     )
     panel_x = max(12, width - 410)
@@ -320,7 +313,7 @@ def draw_command_menu(output, width):
     cv2.rectangle(
         output,
         (panel_x - 10, panel_y - 10),
-        (width - 10, panel_y + 116),
+        (width - 10, panel_y + 92),
         (20, 20, 20),
         -1,
     )
@@ -408,6 +401,7 @@ def main():
 
     background_mode = False
     both_fists_were_closed = False
+    fist_was_closed = False
     menu_open = False
     candidate_command = None
     candidate_command_since = 0.0
@@ -416,9 +410,9 @@ def main():
     candidate_word_since = 0.0
     last_word = None
     last_word_seen = 0.0
-    shutdown_requested = False
     frame_count = 0
     cached_faces = []
+    clear_overlay_requested = False
 
     try:
         while True:
@@ -495,9 +489,6 @@ def main():
                     menu_open = not menu_open
                 elif current_command == "SAY":
                     speech_queue.put(ASSISTANCE_MESSAGE)
-                elif current_command == "EXIT":
-                    shutdown_requested = True
-
             current_word = words[0][0] if words else None
             if current_word is None:
                 candidate_word = None
@@ -521,10 +512,18 @@ def main():
                 background_mode = not background_mode
             both_fists_were_closed = both_fists
 
+            any_fist = any(fists.values())
+            if any_fist and not fist_was_closed:
+                menu_open = False
+                words = []
+                commands = []
+                cached_faces = []
+            fist_was_closed = any_fist
+
             if both_fists:
                 gesture_status = "background toggle"
-            elif any(fists.values()):
-                gesture_status = "fist"
+            elif any_fist:
+                gesture_status = "fist: cleared"
             elif candidate_command is not None:
                 gesture_status = candidate_command.lower()
             elif words:
@@ -631,7 +630,7 @@ def main():
             cv2.imshow(WINDOW_NAME, output)
 
             key = cv2.waitKey(1) & 0xFF
-            if key == 27 or shutdown_requested:
+            if key == 27:
                 break
     finally:
         camera.release()
